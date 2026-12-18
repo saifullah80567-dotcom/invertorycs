@@ -1,0 +1,11 @@
+{
+  "name": "sabuj-bookshop-vercel",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": { "build": "node build-worker.mjs" },
+  "dependencies": {
+    "@neondatabase/serverless": "1.2.1",
+    "ws": "8.23.0"
+  }
+}

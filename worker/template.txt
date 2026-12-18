@@ -1,0 +1,372 @@
+import {mutateBill,amount} from './bill-engine.js';
+// Auth release: six-digit PIN, recovery flow, and no-store app assets.
+const page=__PAGE__,js=__JS__,css=__CSS__;
+const C=(s)=>s.split(";").map(x=>x.trim().split("=")).find(x=>x[0]==="session")?.[1]||"";
+const J=(d,s=200,h={})=>new Response(JSON.stringify(d),{status:s,headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store",...h}});
+const rows=async(db,sql,...a)=>(await db.prepare(sql).bind(...a).all()).results;
+const run=async(db,sql,...a)=>db.prepare(sql).bind(...a).run();
+const m=amount;
+const signedMoney=x=>{if(x===null||x===undefined||String(x).trim()==='')throw Error('Enter a valid amount with at most two decimals');const n=Number(x),v=Math.round(n*100);if(!Number.isFinite(n)||Math.abs(n*100-v)>0.000001||!Number.isSafeInteger(v))throw Error('Enter a valid amount with at most two decimals');return v};
+const i=x=>{let n=Number(x);if(!Number.isSafeInteger(n)||n<0)throw Error("Enter a whole number");return n};
+const now=()=>new Date(Date.now()+21600000).toISOString().slice(0,19)+"+06:00";
+async function ensureExpenseBusinessSchema(db){
+ let applied;
+ try{applied=(await db.prepare("SELECT version FROM app_schema_migrations WHERE version='0017_expense_business'").first())}catch{applied=null}
+ if(applied)return;
+ const statements=[
+  "CREATE TABLE IF NOT EXISTS app_schema_migrations(version TEXT PRIMARY KEY,applied_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS expenses_backup_0017 AS SELECT * FROM expenses",
+  "ALTER TABLE expenses ADD COLUMN business_type TEXT NOT NULL DEFAULT 'shared' CHECK(business_type IN ('shared','book','general'))",
+  "CREATE INDEX idx_expenses_business_date ON expenses(business_type,date)",
+  "CREATE TABLE expense_business_allocations(expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE RESTRICT,business_type TEXT NOT NULL CHECK(business_type IN ('book','general')),amount INTEGER NOT NULL CHECK(amount>0),PRIMARY KEY(expense_id,business_type))",
+  "CREATE INDEX idx_expense_allocations_business ON expense_business_allocations(business_type,expense_id)",
+  "CREATE TRIGGER expense_allocation_insert_guard BEFORE INSERT ON expense_business_allocations BEGIN SELECT CASE WHEN (SELECT business_type FROM expenses WHERE id=NEW.expense_id)!='shared' THEN RAISE(ABORT,'only_shared_expenses_can_be_allocated') END; SELECT CASE WHEN NEW.amount+COALESCE((SELECT SUM(amount) FROM expense_business_allocations WHERE expense_id=NEW.expense_id),0)>(SELECT amount FROM expenses WHERE id=NEW.expense_id) THEN RAISE(ABORT,'expense_allocations_exceed_total') END; END",
+  "CREATE TRIGGER expense_allocation_update_guard BEFORE UPDATE ON expense_business_allocations BEGIN SELECT CASE WHEN (SELECT business_type FROM expenses WHERE id=NEW.expense_id)!='shared' THEN RAISE(ABORT,'only_shared_expenses_can_be_allocated') END; SELECT CASE WHEN NEW.amount+COALESCE((SELECT SUM(amount) FROM expense_business_allocations WHERE expense_id=NEW.expense_id AND business_type!=OLD.business_type),0)>(SELECT amount FROM expenses WHERE id=NEW.expense_id) THEN RAISE(ABORT,'expense_allocations_exceed_total') END; END",
+  "CREATE TRIGGER expense_allocation_amount_guard BEFORE UPDATE OF amount,business_type ON expenses WHEN EXISTS(SELECT 1 FROM expense_business_allocations WHERE expense_id=OLD.id) BEGIN SELECT CASE WHEN NEW.business_type!='shared' OR COALESCE((SELECT SUM(amount) FROM expense_business_allocations WHERE expense_id=OLD.id),0)>NEW.amount THEN RAISE(ABORT,'remove_or_adjust_expense_allocations_first') END; END",
+  "INSERT INTO app_schema_migrations(version,applied_at) VALUES('0017_expense_business',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(version) DO NOTHING"
+ ].map(sql=>db.prepare(sql));
+ try{await db.batch(statements)}catch(error){try{applied=(await db.prepare("SELECT version FROM app_schema_migrations WHERE version='0017_expense_business'").first())}catch{}if(!applied)throw error}
+}
+async function ensureAccountSchema(db){
+ let applied;
+ try{applied=(await db.prepare("SELECT version FROM app_schema_migrations WHERE version='0018_accounts_adjustments'").first())}catch{applied=null}
+ if(applied)return;
+ const statements=[
+  "CREATE TABLE IF NOT EXISTS app_schema_migrations(version TEXT PRIMARY KEY,applied_at TEXT NOT NULL)",
+  "CREATE TABLE accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE UNIQUE,type TEXT NOT NULL CHECK(type IN ('cash','bank','mobile','other')),system_key TEXT UNIQUE,created TEXT NOT NULL,created_by INTEGER REFERENCES users(id) ON DELETE SET NULL)",
+  "INSERT INTO accounts(id,name,type,system_key,created) VALUES('cash','Cash','cash','cash',strftime('%Y-%m-%dT%H:%M:%f+06:00','now')),('bank','Bank','bank','bank',strftime('%Y-%m-%dT%H:%M:%f+06:00','now')),('bkash','bKash','mobile','bkash',strftime('%Y-%m-%dT%H:%M:%f+06:00','now')),('nagad','Nagad','mobile','nagad',strftime('%Y-%m-%dT%H:%M:%f+06:00','now')),('rocket','Rocket','mobile','rocket',strftime('%Y-%m-%dT%H:%M:%f+06:00','now'))",
+  "CREATE TABLE money_entries_backup_0018 AS SELECT * FROM money_entries",
+  "DROP TRIGGER IF EXISTS money_added",
+  "DROP TRIGGER IF EXISTS money_changed",
+  "DROP TRIGGER IF EXISTS money_checkout",
+  "DROP TRIGGER IF EXISTS money_remove_bill",
+  "DROP INDEX IF EXISTS money_transaction_id",
+  "ALTER TABLE money_entries RENAME TO money_entries_previous_0018",
+  "CREATE TABLE money_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,bill_id INTEGER,kind TEXT NOT NULL,amount INTEGER NOT NULL CHECK((kind='adjustment' AND amount<>0) OR (kind!='adjustment' AND amount>0)),method TEXT NOT NULL CHECK(method IN ('cash','bank','qr','bkash','nagad','rocket')),account TEXT NOT NULL CHECK(account IN ('cash','bank','bkash','nagad','rocket') AND ((method='qr' AND account!='cash') OR account=method)),sender TEXT DEFAULT '',receiver TEXT DEFAULT '',day TEXT NOT NULL,reference TEXT NOT NULL DEFAULT '',description TEXT NOT NULL DEFAULT '',request_key TEXT UNIQUE,void INTEGER NOT NULL DEFAULT 0,account_id TEXT REFERENCES accounts(id) ON DELETE RESTRICT,created_by INTEGER REFERENCES users(id) ON DELETE SET NULL)",
+  "INSERT INTO money_entries(id,bill_id,kind,amount,method,account,sender,receiver,day,reference,description,request_key,void,account_id,created_by) SELECT old.id,old.bill_id,old.kind,old.amount,old.method,old.account,old.sender,old.receiver,old.day,old.reference,old.description,old.request_key,old.void,accounts.id,bills.user_id FROM money_entries_previous_0018 old LEFT JOIN accounts ON accounts.system_key=old.account LEFT JOIN bills ON bills.id=old.bill_id",
+  "DROP TABLE money_entries_previous_0018",
+  "ALTER TABLE money_history ADD COLUMN account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL",
+  "ALTER TABLE money_history ADD COLUMN created_by INTEGER REFERENCES users(id) ON DELETE SET NULL",
+  "UPDATE money_history SET account_id=(SELECT account_id FROM money_entries WHERE id=money_history.entry_id),created_by=(SELECT created_by FROM money_entries WHERE id=money_history.entry_id) WHERE entry_id IS NOT NULL",
+  "CREATE UNIQUE INDEX money_transaction_id ON money_entries(account,lower(trim(reference))) WHERE method!='cash' AND trim(reference)!='' AND void=0",
+  "CREATE INDEX money_entries_account_day ON money_entries(account_id,day,id)",
+  "CREATE TRIGGER money_added AFTER INSERT ON money_entries BEGIN UPDATE bills SET paid=(SELECT COALESCE(SUM(amount),0) FROM money_entries WHERE bill_id=NEW.bill_id AND void=0) WHERE id=NEW.bill_id; INSERT INTO money_history(entry_id,bill_id,kind,amount,method,day,reference,description,account,sender,receiver,event,account_id,created_by) VALUES(NEW.id,NEW.bill_id,NEW.kind,NEW.amount,NEW.method,NEW.day,NEW.reference,NEW.description,NEW.account,NEW.sender,NEW.receiver,'Created',NEW.account_id,NEW.created_by); END",
+  "CREATE TRIGGER money_changed AFTER UPDATE ON money_entries BEGIN UPDATE bills SET paid=(SELECT COALESCE(SUM(amount),0) FROM money_entries WHERE bill_id=NEW.bill_id AND void=0) WHERE id=NEW.bill_id; INSERT INTO money_history(entry_id,bill_id,kind,amount,method,day,reference,description,account,sender,receiver,event,account_id,created_by) VALUES(NEW.id,NEW.bill_id,NEW.kind,NEW.amount,NEW.method,NEW.day,NEW.reference,NEW.description,NEW.account,NEW.sender,NEW.receiver,CASE WHEN NEW.void THEN 'Deleted' ELSE 'Edited' END,NEW.account_id,NEW.created_by); END",
+  "CREATE TRIGGER money_checkout AFTER INSERT ON bills WHEN NEW.paid>0 BEGIN INSERT INTO money_entries(bill_id,kind,amount,method,day,reference,description,account,sender,receiver,account_id,created_by) VALUES(NEW.id,NEW.kind,NEW.paid,NEW.method,COALESCE(NEW.payment_date,substr(NEW.created,1,10)),NEW.payment_ref,NEW.payment_note,COALESCE(NULLIF(NEW.account,''),NEW.method),NEW.sender,NEW.receiver,(SELECT id FROM accounts WHERE system_key=COALESCE(NULLIF(NEW.account,''),NEW.method)),NEW.user_id); END",
+  "CREATE TRIGGER money_remove_bill AFTER DELETE ON bills BEGIN UPDATE money_entries SET void=1 WHERE bill_id=OLD.id AND void=0; END",
+  "INSERT INTO app_schema_migrations(version,applied_at) VALUES('0018_accounts_adjustments',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(version) DO NOTHING"
+ ].map(sql=>db.prepare(sql));
+ try{await db.batch(statements)}catch(error){try{applied=(await db.prepare("SELECT version FROM app_schema_migrations WHERE version='0018_accounts_adjustments'").first())}catch{}if(!applied)throw error}
+}
+async function ensureInvoicePrintSchema(db){
+ const additions=[
+  ["invoice_profile","store_name","ALTER TABLE invoice_profile ADD COLUMN store_name TEXT NOT NULL DEFAULT 'Campus Store'"],
+  ["invoice_profile","logo_url","ALTER TABLE invoice_profile ADD COLUMN logo_url TEXT NOT NULL DEFAULT '/campus-store-logo.svg'"],
+  ["invoice_profile","terms","ALTER TABLE invoice_profile ADD COLUMN terms TEXT NOT NULL DEFAULT 'We accept payment via Bangla QR code (bKash, Nagad, Rocket, and bank apps).'"],
+  ["parties","address","ALTER TABLE parties ADD COLUMN address TEXT NOT NULL DEFAULT ''"]
+ ];
+ for(const [table,column,alter] of additions){
+  try{await db.prepare(`SELECT ${column} FROM ${table} LIMIT 1`).all()}catch(error){
+   try{await run(db,alter)}catch(alterError){try{await db.prepare(`SELECT ${column} FROM ${table} LIMIT 1`).all()}catch{throw alterError}}
+  }
+ }
+}
+async function accountBalance(db,account){
+ const entries=await rows(db,"SELECT kind,amount FROM money_entries WHERE void=0 AND (account_id=? OR (account_id IS NULL AND account=?))",account.id,account.system_key||'');
+ let total=entries.reduce((n,x)=>n+(x.kind==='adjustment'?x.amount:(['sale','purchase_return'].includes(x.kind)?x.amount:-x.amount)),0);
+ if(account.system_key){
+  const capital=(await db.prepare("SELECT COALESCE(SUM(amount),0) amount FROM partner_capital WHERE method=?").bind(account.system_key).first())?.amount||0;
+  const expenses=(await db.prepare("SELECT COALESCE(SUM(amount),0) amount FROM expenses WHERE method=? AND category!='Loss on sale of equipment'").bind(account.system_key).first())?.amount||0;
+  total+=capital-expenses;
+ }
+ return total;
+}
+async function hash(p,s){let k=await crypto.subtle.importKey("raw",new TextEncoder().encode(p),"PBKDF2",false,["deriveBits"]),b=await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt:new TextEncoder().encode(s),iterations:100000},k,256);return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("")}
+async function authBucket(req,name){let ip=req.headers.get("CF-Connecting-IP")||"unknown",v=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(name.trim().toLowerCase()+"|"+ip));return [...new Uint8Array(v)].map(x=>x.toString(16).padStart(2,"0")).join("")}
+async function authCheck(db,bucket){let now=Date.now(),a=(await rows(db,"SELECT * FROM login_attempts WHERE bucket=?",bucket))[0];if(!a||a.window_start<now-900000){await run(db,"INSERT INTO login_attempts(bucket,attempts,window_start,locked_until) VALUES(?,0,?,0) ON CONFLICT(bucket) DO UPDATE SET attempts=0,window_start=excluded.window_start,locked_until=0",bucket,now);return 0}return Math.max(0,a.locked_until-now)}
+async function authFail(db,bucket){let now=Date.now();await run(db,"INSERT INTO login_attempts(bucket,attempts,window_start,locked_until) VALUES(?,1,?,0) ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1,locked_until=CASE WHEN attempts+1>=5 THEN ? ELSE locked_until END",bucket,now,now+900000)}
+async function handle(req,env){
+ let u=new URL(req.url),p=u.pathname.slice(5),db=env.DB,post=req.method==="POST",d=post?await req.json():{},token=C(req.headers.get("Cookie")||"");
+ if(["status","state","report","expense","expense-edit","account"].includes(p))await ensureExpenseBusinessSchema(db);
+ if(["state","report","account","transaction","edit-bill","delete-bill","restore-bill","payment","payment-edit","payment-delete"].includes(p))await ensureAccountSchema(db);
+ if(["state","invoice-profile","party"].includes(p))await ensureInvoicePrintSchema(db);
+ if(p==="status"){let a=(await rows(db,"SELECT id,hash FROM users ORDER BY id LIMIT 1"))[0];return J({setup:!a||!a.hash})}
+ if(p==="setup"&&post){let ex=(await rows(db,"SELECT id,hash FROM users ORDER BY id LIMIT 1"))[0];if(ex?.hash)throw Error("Already configured");if(!d.name||!/^\d{6}$/.test(d.password||""))throw Error("PIN must be exactly 6 digits");let s=crypto.randomUUID(),h=await hash(d.password,s),code=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-",""),rs=crypto.randomUUID(),rh=await hash(code,rs);if(ex)await run(db,"UPDATE users SET name=?,hash=?,salt=?,recovery_hash=?,recovery_salt=? WHERE id=? AND hash IS NULL",d.name.trim(),h,s,rh,rs,ex.id);else await run(db,"INSERT INTO users(name,hash,salt,role,recovery_hash,recovery_salt) VALUES(?,?,?,'owner',?,?)",d.name.trim(),h,s,rh,rs);return J({ok:true,recovery_code:code})}
+ if(p==="login"&&post){let bucket=await authBucket(req,d.name||""),wait=await authCheck(db,bucket);if(wait)return J({error:"Too many attempts. Try again in 15 minutes."},429);let a=(await rows(db,"SELECT * FROM users WHERE name=?",d.name))[0],valid=!!a&&!!a.hash&&/^\d{6}$/.test(d.password||"")&&a.hash===await hash(d.password,a.salt);if(!valid){await authFail(db,bucket);return J({error:"Incorrect username or PIN"},401)}await run(db,"DELETE FROM login_attempts WHERE bucket=?",bucket);let t=crypto.randomUUID()+crypto.randomUUID();await run(db,"INSERT INTO sessions VALUES(?,?,?)",t,a.id,Date.now()+43200000);return J({ok:true},200,{"set-cookie":"session="+t+"; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200"})}
+ if(p==="activate-owner"&&post){
+  let email=(d.name||"").trim().toLowerCase(),code=(d.code||"").trim().toLowerCase(),pin=d.password||"";
+  if(!email||!code||!/^\d{6}$/.test(pin))return J({error:"Enter the invited email, invitation code, and a 6-digit PIN"},400);
+  let bucket=await authBucket(req,email),wait=await authCheck(db,bucket);if(wait)return J({error:"Too many attempts. Try again in 15 minutes."},429);
+  let inv=(await rows(db,"SELECT * FROM owner_invites WHERE email=? AND expires>?",email,Date.now()))[0];
+  if(!inv||inv.token_hash!==await hash(code,inv.token_salt)){await authFail(db,bucket);return J({error:"Invitation code is invalid or expired"},401)}
+  let exists=(await rows(db,"SELECT id FROM users WHERE name=?",email))[0];if(exists)throw Error("An account already exists for this email");
+  let salt=crypto.randomUUID(),passHash=await hash(pin,salt),recovery=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-",""),recoverySalt=crypto.randomUUID(),recoveryHash=await hash(recovery,recoverySalt);
+  await run(db,"INSERT INTO users(name,hash,salt,role,recovery_hash,recovery_salt) VALUES(?,?,?,'owner',?,?)",email,passHash,salt,recoveryHash,recoverySalt);
+  let uid=(await rows(db,"SELECT id FROM users WHERE name=?",email))[0].id;await run(db,"DELETE FROM owner_invites WHERE email=?",email);await run(db,"DELETE FROM login_attempts WHERE bucket=?",bucket);
+  await run(db,"INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)",uid,"owner_invite_activated",JSON.stringify({email}),now());
+  let token=crypto.randomUUID()+crypto.randomUUID();await run(db,"INSERT INTO sessions VALUES(?,?,?)",token,uid,Date.now()+43200000);
+  return J({ok:true,recovery_code:recovery},200,{"set-cookie":"session="+token+"; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200"})
+ }
+ if(p==="reset"&&post){if(!d.name||!d.code||!/^\d{6}$/.test(d.password||""))return J({error:"Enter your username, recovery code, and a 6-digit PIN"},400);let bucket=await authBucket(req,d.name),wait=await authCheck(db,bucket);if(wait)return J({error:"Too many attempts. Try again in 15 minutes."},429);let a=(await rows(db,"SELECT * FROM users WHERE name=?",d.name))[0],ok=!!a&&!!a.recovery_hash&&a.recovery_hash===await hash(d.code,a.recovery_salt);if(!ok){await authFail(db,bucket);return J({error:"Username or recovery code is incorrect"},401)}let s=crypto.randomUUID(),h=await hash(d.password,s),code=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-",""),rs=crypto.randomUUID(),rh=await hash(code,rs);await run(db,"UPDATE users SET hash=?,salt=?,recovery_hash=?,recovery_salt=? WHERE id=?",h,s,rh,rs,a.id);await run(db,"DELETE FROM login_attempts WHERE bucket=?",bucket);await run(db,"INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)",a.id,"password_reset","PIN reset with recovery code",now());return J({ok:true,recovery_code:code})}
+ let me=(await rows(db,"SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token=? AND s.expires>?",token,Date.now()))[0];if(!me)return J({error:"Please sign in"},401);
+ if(post&&req.headers.get("Idempotency-Key")){let old=(await rows(db,"SELECT result FROM requests WHERE user_id=? AND path=? AND key=?",me.id,p,req.headers.get("Idempotency-Key")))[0];if(old)return J(JSON.parse(old.result))}
+ let out={ok:true};
+ if(post&&['transaction','edit-bill','delete-bill','restore-bill'].includes(p))return J(await mutateBill(db,p,d,me,req.headers.get('Idempotency-Key'),now()));
+ if(p==="adjust"&&post){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const qty=Number(d.qty),productId=Number(d.product_id),reason=String(d.reason||"").trim(),key=req.headers.get("Idempotency-Key");
+  if(!key||!Number.isSafeInteger(qty)||qty===0||!Number.isSafeInteger(productId)||!reason)return J({error:"Enter a non-zero whole quantity and a reason"},400);
+  try{
+   await run(db,"INSERT INTO stock_adjustments(user_id,request_key,product_id,qty,reason,created) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,request_key) DO NOTHING",me.id,key,productId,qty,reason,now());
+  }catch(e){
+   const detail=String(e.message)+" "+String(e.cause);
+   if(detail.includes("insufficient_stock"))return J({error:"Quantity exceeds available stock"},400);
+   if(detail.includes("missing_product"))return J({error:"Product no longer exists"},404);
+   throw e
+  }
+  return J(out)
+ }
+ if(p==="user"&&post){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const name=String(d.name||"").trim();
+  if(!name||!["owner","staff"].includes(d.role))return J({error:"Enter a username and select a role"},400);
+  if(typeof d.password!=="string"||!/^[0-9]{6}$/.test(d.password))return J({error:"Enter exactly 6 digits"},400);
+  const salt=crypto.randomUUID(),rs=crypto.randomUUID(),code=crypto.randomUUID().replaceAll("-","");
+  const [pinHash,recoveryHash]=await Promise.all([hash(d.password,salt),hash(code,rs)]);
+  const inserted=await db.prepare("INSERT INTO users(name,hash,salt,role,recovery_hash,recovery_salt) VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO NOTHING").bind(name,pinHash,salt,d.role,recoveryHash,rs).run();
+  if(!inserted.meta.changes)return J({error:"Username already exists"},409);
+  await run(db,"INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)",me.id,"user",JSON.stringify({name,role:d.role}),now());
+  return J({ok:true,recovery_code:code})
+ }
+ if(p==="user-edit"&&post){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const id=Number(d.id),name=String(d.name||"").trim(),role=String(d.role||""),password=String(d.password||""),key=req.headers.get("Idempotency-Key");
+  if(!Number.isSafeInteger(id)||id<1)return J({error:"Choose a valid team member"},400);
+  if(!name||name.length>80||!["owner","staff"].includes(role))return J({error:"Enter a username under 80 characters and select a role"},400);
+  if(password&&!/^[0-9]{6}$/.test(password))return J({error:"PIN must be exactly 6 digits"},400);
+  if(!key)return J({error:"A request identifier is required"},400);
+  const target=(await rows(db,"SELECT id,name,role FROM users WHERE id=?",id))[0];if(!target)return J({error:"Team member no longer exists"},404);
+  const duplicate=(await rows(db,"SELECT id FROM users WHERE LOWER(name)=LOWER(?) AND id!=?",name,id))[0];if(duplicate)return J({error:"Username already exists"},409);
+  if(id===me.id&&role!=="owner")return J({error:"You cannot remove your own owner access"},400);
+  if(target.role==="owner"&&role!=="owner"&&(await rows(db,"SELECT id FROM users WHERE role='owner'" )).length<=1)return J({error:"The shop must keep at least one owner"},400);
+  const resetPin=!!password,statements=[db.prepare("UPDATE users SET name=?,role=? WHERE id=?").bind(name,role,id)];
+  if(resetPin){const salt=crypto.randomUUID(),pinHash=await hash(password,salt);statements[0]=db.prepare("UPDATE users SET name=?,role=?,hash=?,salt=? WHERE id=?").bind(name,role,pinHash,salt,id);statements.push(id===me.id?db.prepare("DELETE FROM sessions WHERE user_id=? AND token!=?").bind(id,token):db.prepare("DELETE FROM sessions WHERE user_id=?").bind(id));}
+  const stamp=now(),result={ok:true,pin_reset:resetPin};
+  statements.push(db.prepare("INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)").bind(me.id,"user_edit",JSON.stringify({id,before:{name:target.name,role:target.role},after:{name,role},pin_reset:resetPin}),stamp));
+  statements.push(db.prepare("INSERT INTO requests(user_id,path,key,result) VALUES(?,?,?,?)").bind(me.id,p,key,JSON.stringify(result)));
+  try{await db.batch(statements)}catch(error){const saved=(await rows(db,"SELECT result FROM requests WHERE user_id=? AND path=? AND key=?",me.id,p,key))[0];if(saved)return J(JSON.parse(saved.result));if(String(error.message).includes("UNIQUE"))return J({error:"Username already exists"},409);throw error}
+  return J(result)
+ }
+ if(p==="logout"){await run(db,"DELETE FROM sessions WHERE token=?",token);return J(out,200,{"set-cookie":"session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"})}
+ if(p==="state"){let [core,expenseAllocations,accounts]=await Promise.all([Promise.all(["products","parties","bills","lines","movements","payments","expenses"].map(t=>rows(db,"SELECT * FROM "+t+" ORDER BY id DESC"))),rows(db,"SELECT * FROM expense_business_allocations ORDER BY expense_id,business_type"),rows(db,"SELECT id,name,type,system_key FROM accounts ORDER BY CASE WHEN system_key IS NULL THEN 1 ELSE 0 END,CASE system_key WHEN 'cash' THEN 1 WHEN 'bank' THEN 2 WHEN 'bkash' THEN 3 WHEN 'nagad' THEN 4 WHEN 'rocket' THEN 5 ELSE 6 END,name COLLATE NOCASE")]);let [products,parties,bills,lines,movements,payments,expenses]=core;return J({user:{name:me.name,role:me.role},products,parties,bills,lines,movements,payments,expenses,accounts,expenseAllocations,invoiceProfile:(await rows(db,"SELECT * FROM invoice_profile WHERE id=1"))[0]||{},capitalTotals:await rows(db,"SELECT method,SUM(amount) amount FROM partner_capital GROUP BY method"),money:await rows(db,"SELECT * FROM money_entries ORDER BY day DESC,id DESC"),moneyHistory:await rows(db,"SELECT * FROM money_history ORDER BY id DESC"),today:now().slice(0,10),...(me.role==="owner"?{users:await rows(db,"SELECT id,name,role FROM users"),audit:await rows(db,"SELECT * FROM audit ORDER BY id DESC LIMIT 200")}:{})})}
+ if(p==="account"&&post){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const key=req.headers.get("Idempotency-Key"),action=String(d.action||""),name=String(d.name||"").trim(),allowedTypes=["cash","bank","mobile","other"];
+  if(!key||!name||name.length>80)throw Error("Enter an account name under 80 characters");
+  const dateOK=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v;
+  let account,delta=0,id,statements=[];
+  if(action==="add"){
+   const type=String(d.type||"");if(!allowedTypes.includes(type))throw Error("Choose a valid account type");
+   const opening=signedMoney(d.opening_balance??0);id=crypto.randomUUID();
+   account={id,name,type,system_key:null};
+   statements.push(db.prepare("INSERT INTO accounts(id,name,type,system_key,created,created_by) VALUES(?,?,?,NULL,?,?)").bind(id,name,type,now(),me.id));
+   if(opening){const base=type==="cash"?"cash":type==="mobile"?"bkash":"bank";statements.push(db.prepare("INSERT INTO money_entries(bill_id,kind,amount,method,account,day,description,account_id,created_by,request_key) VALUES(NULL,'adjustment',?,?,?,?,?,?,?,?)").bind(opening,base,base,now().slice(0,10),"Opening balance",id,me.id,key+":opening"))}
+   statements.push(db.prepare("INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)").bind(me.id,"account_add",JSON.stringify({id,name,type,opening_balance:opening}),now()));
+   const result={ok:true,id};statements.push(db.prepare("INSERT INTO requests(user_id,path,key,result) VALUES(?,?,?,?)").bind(me.id,p,key,JSON.stringify(result)));
+   try{await db.batch(statements)}catch(error){if(String(error.message).includes("UNIQUE"))return J({error:"An account with that name already exists"},409);throw error}
+   return J(result)
+  }
+  if(action!=="edit")throw Error("Choose a valid account action");
+  id=String(d.id||"");account=(await rows(db,"SELECT id,name,type,system_key FROM accounts WHERE id=?",id))[0];if(!account)throw Error("Account no longer exists");
+  const duplicate=(await rows(db,"SELECT id FROM accounts WHERE name=? COLLATE NOCASE AND id!=?",name,id))[0];if(duplicate)throw Error("An account with that name already exists");
+  const current=await accountBalance(db,account),target=signedMoney(d.new_balance),reason=String(d.reason||"").trim(),day=String(d.day||"");delta=target-current;
+  if(delta&&(!reason||reason.length>500||!dateOK(day)))throw Error("Enter a reason and a valid adjustment date");
+  const base=account.system_key|| (account.type==="cash"?"cash":account.type==="mobile"?"bkash":"bank");
+  statements.push(db.prepare("UPDATE accounts SET name=? WHERE id=?").bind(name,id));
+  if(delta)statements.push(db.prepare("INSERT INTO money_entries(bill_id,kind,amount,method,account,day,description,account_id,created_by,request_key) VALUES(NULL,'adjustment',?,?,?,?,?,?,?,?)").bind(delta,base,base,day,reason,id,me.id,key+":adjust"));
+  statements.push(db.prepare("INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)").bind(me.id,delta?"account_adjustment":"account_rename",JSON.stringify({id,before:{name:account.name,balance:current},after:{name,balance:target},delta,reason:delta?reason:"",day:delta?day:""}),now()));
+  const result={ok:true,id,delta};statements.push(db.prepare("INSERT INTO requests(user_id,path,key,result) VALUES(?,?,?,?)").bind(me.id,p,key,JSON.stringify(result)));
+  try{await db.batch(statements)}catch(error){if(String(error.message).includes("UNIQUE"))return J({error:"An account with that name already exists"},409);throw error}
+  return J(result)
+ }
+ if(p==="invoice-profile"&&post){if(me.role!=="owner")return J({error:"Owner permission required"},403);const fields=["address","phone","whatsapp","email","website"].map(k=>String(d[k]||"").trim().slice(0,250)),storeName=String(d.store_name||"").trim().slice(0,120),logoUrl=String(d.logo_url||"").trim().slice(0,500),terms=String(d.terms||"").trim().slice(0,2000);if(!storeName)throw Error("Store name is required");if(!logoUrl||(!logoUrl.startsWith("/")&&!/^https:\/\//i.test(logoUrl)))throw Error("Logo must be a local path or HTTPS URL");await run(db,"INSERT INTO invoice_profile(id,address,phone,whatsapp,email,website,store_name,logo_url,terms) VALUES(1,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET address=excluded.address,phone=excluded.phone,whatsapp=excluded.whatsapp,email=excluded.email,website=excluded.website,store_name=excluded.store_name,logo_url=excluded.logo_url,terms=excluded.terms",...fields,storeName,logoUrl,terms);return J({ok:true})}
+ if(post&&['product','product-delete'].includes(p))return J(await inventoryProduct(db,p,d,me,req.headers.get('Idempotency-Key')));
+ if(p==='product-import'&&post)return J(await inventoryProductImport(db,d,me,req.headers.get('Idempotency-Key'),now()));
+ else if(p==="party"&&post){if(d.id){await run(db,"UPDATE parties SET address=? WHERE id=?",String(d.address||"").trim().slice(0,500),i(d.id))}else{if(!String(d.name||"").trim()||!['customer','supplier'].includes(d.kind))throw Error("Enter a name and valid type");await run(db,"INSERT INTO parties(name,kind,phone,address) VALUES(?,?,?,?)",String(d.name).trim().slice(0,120),d.kind,String(d.phone||"").trim().slice(0,40),String(d.address||"").trim().slice(0,500))}}
+ else if(["expense","expense-edit"].includes(p)&&post){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const amount=m(d.amount),businessType=d.business_type||"shared",dateOK=typeof d.date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d.date)&&!Number.isNaN(Date.parse(d.date))&&new Date(d.date+"T00:00:00Z").toISOString().slice(0,10)===d.date;
+  if(!["shared","book","general"].includes(businessType)||!dateOK||!Number.isSafeInteger(amount)||amount<=0||!["Rent","Salary","Utilities","Transport","Other","Interest expense","Loss on sale of equipment","Owner withdrawal","Debt principal","Tax"].includes(d.category)||!["cash","bank"].includes(d.method||"cash"))throw Error("Enter a valid date, expense category, amount, business category and account");
+  const allocations=businessType==="shared"?[["book",m(d.book_allocation||0)],["general",m(d.general_allocation||0)]].filter(x=>x[1]>0):[];
+  if(allocations.some(x=>!Number.isSafeInteger(x[1]))||allocations.reduce((n,x)=>n+x[1],0)>amount)throw Error("Business allocations cannot exceed the expense amount");
+  const batch=[];
+  if(p==="expense"){
+   const key=req.headers.get("Idempotency-Key");if(!key)throw Error("A request identifier is required");
+   batch.push(db.prepare("INSERT INTO expenses(category,amount,date,note,user_id,method,request_key,business_type) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING").bind(d.category,amount,d.date,String(d.note||"").slice(0,500),me.id,d.method||"cash",key,businessType));
+   for(const [type,value] of allocations)batch.push(db.prepare("INSERT INTO expense_business_allocations(expense_id,business_type,amount) SELECT id,?,? FROM expenses WHERE request_key=? ON CONFLICT(expense_id,business_type) DO UPDATE SET amount=excluded.amount").bind(type,value,key));
+  }else{
+   const id=i(Number(d.id));const old=(await rows(db,"SELECT id FROM expenses WHERE id=?",id))[0];if(!old)throw Error("Expense no longer exists");
+   batch.push(db.prepare("DELETE FROM expense_business_allocations WHERE expense_id=?").bind(id));
+   batch.push(db.prepare("UPDATE expenses SET category=?,amount=?,date=?,note=?,method=?,business_type=? WHERE id=?").bind(d.category,amount,d.date,String(d.note||"").slice(0,500),d.method||"cash",businessType,id));
+   for(const [type,value] of allocations)batch.push(db.prepare("INSERT INTO expense_business_allocations(expense_id,business_type,amount) VALUES(?,?,?)").bind(id,type,value));
+  }
+  await db.batch(batch);
+ }
+ else if(["payment","payment-edit","payment-delete"].includes(p)&&post){
+  const editing=p!=="payment",deleting=p==="payment-delete";
+  const entry=editing?(await rows(db,"SELECT * FROM money_entries WHERE id=? AND void=0",d.id))[0]:null;
+  const bill=(await rows(db,"SELECT * FROM bills WHERE id=?",editing?entry?.bill_id||0:d.bill_id))[0];
+  if(!bill||bill.cancelled)throw Error("Bill or payment no longer exists or is cancelled");
+  if((editing||bill.kind==="purchase")&&me.role!=="owner")return J({error:"Owner permission required"},403);
+  if(deleting)await run(db,"UPDATE money_entries SET void=1 WHERE id=? AND void=0",d.id);
+  else{
+   validateMoneyFields(d);
+   const amount=m(d.amount);
+   if(!Number.isSafeInteger(amount)||amount<=0)throw Error("Enter a positive payment amount");
+   if(editing)await run(db,"UPDATE money_entries SET amount=?,method=?,day=?,reference=?,description=?,account=?,sender=?,receiver=?,account_id=(SELECT id FROM accounts WHERE system_key=?),created_by=? WHERE id=? AND void=0",amount,d.method,d.day,d.reference||"",d.description||"",d.account,d.sender||"",d.receiver||"",d.account,me.id,d.id);
+   else{
+    const key=req.headers.get("Idempotency-Key");if(!key||bill.kind==="return")throw Error("Invalid payment request");
+    await run(db,"INSERT INTO money_entries(bill_id,kind,amount,method,day,reference,description,account,sender,receiver,request_key,account_id,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM accounts WHERE system_key=?),?) ON CONFLICT(request_key) DO NOTHING",bill.id,bill.kind,amount,d.method,d.day,d.reference||"",d.description||"",d.account,d.sender||"",d.receiver||"",key,d.account,me.id)
+   }
+  }
+ }
+ else if(p==="partner-capital"||p==="partner-report"){
+  if(me.role!=="owner")return J({error:"Owner permission required"},403);
+  const dateOK=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().startsWith(v);
+  if(p==="partner-capital"&&post){
+   const name=String(d.name||"").trim(),amount=m(d.amount),key=req.headers.get("Idempotency-Key");
+   if(!name||name.length>100||!key||!dateOK(d.day)||d.day>now().slice(0,10)||!Number.isSafeInteger(amount)||amount<=0)throw Error("Enter a name, positive investment and valid effective date");
+   await run(db,"INSERT INTO partner_capital(name,day,amount,request_key,method) VALUES(COALESCE((SELECT name FROM partner_capital WHERE name=? ORDER BY id LIMIT 1),?),?,?,?,?) ON CONFLICT(request_key) DO NOTHING",name,name,d.day,amount,key,d.method||"cash");
+  }else if(p==="partner-report"&&!post){
+   const from=u.searchParams.get("from"),to=u.searchParams.get("to");
+   if(!dateOK(from)||!dateOK(to)||from>to)throw Error("Choose a valid date range");
+   const entries=await rows(db,"SELECT name,day,amount FROM partner_capital WHERE day<=? ORDER BY day,id",to);
+   const days=await rows(db,"SELECT day,income FROM partner_income_days WHERE day BETWEEN ? AND ? ORDER BY day",from,to);
+   return J(partnerShares(entries,days,from,to));
+  }else return J({error:"Method not allowed"},405)
+ }
+ else if(p==="report"){
+  let from=u.searchParams.get("from")||now().slice(0,10),to=u.searchParams.get("to")||now().slice(0,10),valid=d=>/^\d{4}-\d{2}-\d{2}$/.test(d)&&!Number.isNaN(Date.parse(d))&&new Date(d+"T00:00:00Z").toISOString().slice(0,10)===d;
+  if(!valid(from)||!valid(to)||from>to)return J({error:"Choose a valid date range"},400);
+  let l=await rows(db,"SELECT l.*,b.kind FROM lines l JOIN bills b ON b.id=l.bill_id WHERE b.cancelled=0 AND substr(b.created,1,10) BETWEEN ? AND ?",from,to);
+  let gross=l.filter(x=>x.kind==="sale").reduce((a,x)=>a+x.qty*x.price,0),discounts=l.filter(x=>x.kind==="sale").reduce((a,x)=>a+x.qty*x.discount,0),returns=l.filter(x=>x.kind==="return").reduce((a,x)=>a+x.qty*(x.price-x.discount)-x.return_discount,0),cogs=l.reduce((a,x)=>a+(x.kind==="sale"?1:x.kind==="return"?-1:0)*x.qty*x.cost,0);
+  let stockMoves=(await rows(db,"SELECT COALESCE(SUM(-qty*cost),0) n FROM movements WHERE bill_id IS NULL AND reason!='opening' AND substr(created,1,10) BETWEEN ? AND ?",from,to))[0].n,damaged=l.filter(x=>x.kind==="return"&&!x.sellable).reduce((a,x)=>a+x.qty*x.cost,0),stock_loss=stockMoves+damaged;
+  let expenseRows=await rows(db,"SELECT category,COALESCE(SUM(amount),0) amount FROM expenses WHERE date BETWEEN ? AND ? GROUP BY category",from,to),amount=c=>expenseRows.find(x=>x.category===c)?.amount||0,expenseCats=["Rent","Salary","Utilities","Transport","Other"],expenses_by_category=expenseRows.filter(x=>expenseCats.includes(x.category)),operating_costs=expenses_by_category.reduce((a,x)=>a+x.amount,0),interest_expense=amount("Interest expense"),disposal_loss=amount("Loss on sale of equipment"),income_tax=amount("Tax"),net_sales=gross-discounts-returns+(await rows(db,"SELECT COALESCE(SUM(delivery-bill_discount),0) n FROM bills WHERE kind='sale' AND cancelled=0 AND substr(created,1,10) BETWEEN ? AND ?",from,to))[0].n,gross_profit=net_sales-cogs,operating_income=gross_profit-operating_costs-stock_loss,income_before_tax=operating_income-interest_expense-disposal_loss,net_income=income_before_tax-income_tax;
+  const business=u.searchParams.get("business")||"all";if(!["all","book","general"].includes(business))return J({error:"Choose a valid business category"},400);
+  if(business!=="all"){
+   l=await rows(db,"SELECT l.*,b.kind,b.id AS parent_bill,b.delivery,b.bill_discount FROM lines l JOIN bills b ON b.id=l.bill_id JOIN products p ON p.id=l.product_id WHERE b.cancelled=0 AND substr(b.created,1,10) BETWEEN ? AND ? AND COALESCE(p.product_type,'book')=?",from,to,business);
+   gross=l.filter(x=>x.kind==="sale").reduce((n,x)=>n+x.qty*x.price,0);discounts=l.filter(x=>x.kind==="sale").reduce((n,x)=>n+x.qty*x.discount,0);returns=l.filter(x=>x.kind==="return").reduce((n,x)=>n+x.qty*(x.price-x.discount)-x.return_discount,0);cogs=l.reduce((n,x)=>n+(x.kind==="sale"?1:x.kind==="return"?-1:0)*x.qty*x.cost,0);
+   const billRows=await rows(db,"SELECT b.id,b.kind,b.total,b.delivery,b.bill_discount,COALESCE(p.product_type,'book') AS business_type,SUM(l.qty*l.price) AS weight FROM bills b JOIN lines l ON l.bill_id=b.id JOIN products p ON p.id=l.product_id WHERE b.cancelled=0 AND b.kind IN ('sale','purchase','purchase_return') AND substr(b.created,1,10) BETWEEN ? AND ? GROUP BY b.id,b.kind,b.total,b.delivery,b.bill_discount,p.product_type",from,to),weights=new Map();
+   for(const row of billRows){const value=weights.get(row.id)||{kind:row.kind,total:row.total,delivery:row.delivery||0,bill_discount:row.bill_discount||0,book:0,general:0};value[row.business_type==='general'?'general':'book']+=Number(row.weight||0);weights.set(row.id,value)}
+   let billAdjustment=0,purchases=0;for(const bill of weights.values()){const totalWeight=bill.book+bill.general;if(!totalWeight)continue;const bookShare=Math.round(bill.total*bill.book/totalWeight),selectedPurchase=business==='book'?bookShare:bill.total-bookShare;if(bill.kind==='purchase'||bill.kind==='purchase_return')purchases+=(bill.kind==='purchase_return'?-1:1)*selectedPurchase;if(bill.kind==='sale'){const adjustment=bill.delivery-bill.bill_discount,bookAdjustment=Math.round(adjustment*bill.book/totalWeight);billAdjustment+=business==='book'?bookAdjustment:adjustment-bookAdjustment}}
+   net_sales=gross-discounts-returns+billAdjustment;gross_profit=net_sales-cogs;
+   stockMoves=(await rows(db,"SELECT COALESCE(SUM(-m.qty*m.cost),0) n FROM movements m JOIN products p ON p.id=m.product_id WHERE COALESCE(p.product_type,'book')=? AND m.bill_id IS NULL AND m.reason!='opening' AND substr(m.created,1,10) BETWEEN ? AND ?",business,from,to))[0].n;stock_loss=stockMoves+l.filter(x=>x.kind==='return'&&!x.sellable).reduce((n,x)=>n+x.qty*x.cost,0);
+   const unallocated_shared_expenses_by_category=await rows(db,"SELECT e.category,SUM(e.amount-COALESCE(a.allocated,0)) amount FROM expenses e LEFT JOIN (SELECT expense_id,SUM(amount) allocated FROM expense_business_allocations GROUP BY expense_id) a ON a.expense_id=e.id WHERE e.business_type='shared' AND e.date BETWEEN ? AND ? AND e.amount>COALESCE(a.allocated,0) GROUP BY e.category",from,to),unallocated_shared_expenses=unallocated_shared_expenses_by_category.reduce((n,x)=>n+Number(x.amount||0),0);
+   expenseRows=await rows(db,"SELECT category,SUM(amount) amount FROM (SELECT category,amount FROM expenses WHERE date BETWEEN ? AND ? AND business_type=? UNION ALL SELECT e.category,a.amount FROM expense_business_allocations a JOIN expenses e ON e.id=a.expense_id WHERE e.date BETWEEN ? AND ? AND e.business_type='shared' AND a.business_type=?) GROUP BY category",from,to,business,from,to,business);
+   expenses_by_category=expenseRows.filter(x=>expenseCats.includes(x.category));operating_costs=expenses_by_category.reduce((n,x)=>n+Number(x.amount||0),0);interest_expense=amount("Interest expense");disposal_loss=amount("Loss on sale of equipment");income_tax=amount("Tax");
+   operating_income=gross_profit-operating_costs;income_before_tax=operating_income-interest_expense-disposal_loss;net_income=income_before_tax-income_tax;
+   return J({business,purchases,gross_sales:gross,discounts,returns,net_sales,cogs,cost_of_sales:cogs,gross_profit,expenses_by_category,operating_costs,unallocated_shared_expenses,unallocated_shared_expenses_by_category,stock_loss,operating_income,interest_expense,disposal_loss,income_before_tax,income_tax,net_income});
+  }
+  const purchases=(await rows(db,"SELECT COALESCE(SUM(CASE WHEN kind='purchase_return' THEN -total ELSE total END),0) AS amount FROM bills WHERE cancelled=0 AND kind IN ('purchase','purchase_return') AND substr(created,1,10) BETWEEN ? AND ?",from,to))[0].amount;operating_income=gross_profit-operating_costs;income_before_tax=operating_income-interest_expense-disposal_loss;net_income=income_before_tax-income_tax;return J({business,purchases,gross_sales:gross,discounts,returns,net_sales,cogs,cost_of_sales:cogs,gross_profit,expenses_by_category,operating_costs,stock_loss,operating_income,interest_expense,disposal_loss,income_before_tax,income_tax,net_income})
+ }
+ else return J({error:"Not found"},404);
+ if(post){let k=req.headers.get("Idempotency-Key");if(k)await run(db,"INSERT OR IGNORE INTO requests VALUES(?,?,?,?)",me.id,p,k,JSON.stringify(out));await run(db,"INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)",me.id,p,JSON.stringify(d),now())}
+ return J(out)
+}
+function partnerShares(entries,days,from,to){
+ const members=new Map();let cursor=0,total=0,net=0,unallocated=0;
+ function addThrough(day){
+  while(cursor<entries.length&&entries[cursor].day<=day){
+   const e=entries[cursor++],member=members.get(e.name)||{name:e.name,capital:0,profit:0};
+   member.capital+=e.amount;total+=e.amount;members.set(e.name,member)
+  }
+ }
+ for(const {day,income} of days){
+  addThrough(day);net+=income;
+  if(!total){unallocated+=income;continue}
+  const amount=BigInt(Math.abs(income)),den=BigInt(total);
+  const parts=Array.from(members.values(),member=>{
+   const weight=amount*BigInt(member.capital);
+   return {member,share:Number(weight/den),remainder:weight%den}
+  }).sort((a,b)=>a.remainder===b.remainder?0:a.remainder>b.remainder?-1:1);
+  const extra=Math.abs(income)-parts.reduce((n,p)=>n+p.share,0);
+  parts.forEach((p,i)=>{p.member.profit+=Math.sign(income)*(p.share+(i<extra?1:0))})
+ }
+ addThrough(to);
+ return {members:Array.from(members.values(),m=>({...m,percent:100*m.capital/total})),entries:entries.filter(e=>e.day>=from).reverse(),net,unallocated}
+}
+function validateMoneyFields(d){
+ d.account=d.method==="qr"?d.account:d.method; if(!["cash","bank","bkash","nagad","rocket"].includes(d.account)||(d.method==="qr"&&d.account==="cash"))throw Error("Choose a valid settlement account"); if(!["cash","bank","qr","bkash","nagad","rocket"].includes(d.method)||!/^\d{4}-\d{2}-\d{2}$/.test(d.day)||!Number.isFinite(Date.parse(d.day))||!new Date(d.day).toISOString().startsWith(d.day))throw Error("Select cash or bank and enter a valid transaction date")
+}
+export default {async fetch(req,env){let u=new URL(req.url);if(u.pathname.startsWith("/api/"))try{return await handle(req,env)}catch(e){return J({error:String(e.message).includes("money_transaction_id")?"This transaction ID is already recorded for this account":e.message||"Request failed"},400)}let path=u.pathname;if(path==="/app.js")return new Response(js,{headers:{"content-type":"text/javascript; charset=utf-8","cache-control":"no-store"}});if(path==="/style.css")return new Response(css,{headers:{"content-type":"text/css; charset=utf-8","cache-control":"no-store"}});return new Response(page,{headers:{"content-type":"text/html; charset=utf-8","x-frame-options":"DENY","x-content-type-options":"nosniff","cache-control":"no-store"}})}};
+
+async function inventoryProduct(db,path,d,user,key){
+ if(user.role!=='owner'||!key)throw Error('Owner permission and a request identifier are required');
+ const statements=[],add=(query,...args)=>statements.push(db.prepare(query).bind(...args));
+ if(path==='product-delete'){
+  const id=i(d.id);
+  const check=await db.prepare('SELECT stock,(SELECT count(*) FROM movements WHERE product_id=products.id)+(SELECT count(*) FROM lines WHERE product_id=products.id) history FROM products WHERE id=?').bind(id).first();
+  if(!check||check.stock||check.history)throw Error('Only unused products with zero stock can be deleted. Stock and bill history are protected.');
+  add('DELETE FROM products WHERE id=? AND stock=0 AND NOT EXISTS(SELECT 1 FROM movements WHERE product_id=?) AND NOT EXISTS(SELECT 1 FROM lines WHERE product_id=?)',id,id,id);
+  add('INSERT INTO ledger_assert SELECT changes()');add('DELETE FROM ledger_assert');
+ }else{
+  const name=String(d.name||'').trim(),image=String(d.image_url||'').trim();
+  if(!name||image&&!/^https:\/\//i.test(image))throw Error('Enter a product name and an HTTPS thumbnail URL or leave the image blank');
+  const hasCost=Object.prototype.hasOwnProperty.call(d,'cost'),rawCost=d.cost,costNumber=rawCost===null||String(rawCost).trim()===''?NaN:Number(rawCost);
+  if(d.id&&hasCost&&(!Number.isFinite(costNumber)||costNumber<0))throw Error('Enter a purchase price of 0 or more');
+  const fields=['name','author','publisher','edition','isbn','price','shelf','low','product_type','brand','color','size','category','image_url'];
+  const values=[name,d.author||'',d.publisher||'',d.edition||'',d.isbn||'',m(d.price),d.shelf||'',i(d.low||0),d.product_type==='general'?'general':'book',d.brand||'',d.color||'',d.size||'',String(d.category||'').trim(),image];
+  if(d.id){
+   const id=i(d.id),current=await db.prepare('SELECT id,avg_cost FROM products WHERE id=?').bind(id).first();
+   if(!current)throw Error('Product no longer exists');
+   if(hasCost){
+    const nextCost=m(costNumber);
+    fields.push('avg_cost');values.push(nextCost);
+    if(nextCost!==Number(current.avg_cost||0))add("INSERT INTO movements(product_id,qty,reason,created,user_id,cost) VALUES(?,0,'unit_cost_adjustment',?,?,?)",id,now(),user.id,nextCost);
+   }
+   add('UPDATE products SET '+fields.map(f=>f+'=?').join(',')+' WHERE id=?',...values,id)
+  }
+  else{
+   const opening=i(d.opening||0),cost=m(d.cost||0);
+   add('INSERT INTO products('+fields.join(',')+',stock,avg_cost,creation_key,updated_day) VALUES('+Array(18).fill('?').join(',')+')',...values,opening,cost,key,now().slice(0,10));
+   if(opening)add("INSERT INTO movements(product_id,qty,reason,created,user_id,cost) SELECT id,?,'opening',?,?,? FROM products WHERE creation_key=?",opening,now(),user.id,cost,key);
+  }
+ }
+ add('INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)',user.id,path,JSON.stringify(d),now());
+ add('INSERT INTO requests VALUES(?,?,?,?)',user.id,path,key,'{"ok":true}');
+ try{await db.batch(statements)}catch(e){if(!await db.prepare('SELECT 1 FROM requests WHERE user_id=? AND path=? AND key=?').bind(user.id,path,key).first())throw e}
+ return {ok:true};
+}
+
+async function inventoryProductImport(db,d,user,key,stamp){
+ if(user.role!=='owner'||!key)throw Error('Owner permission and a request identifier are required');
+ const source=Array.isArray(d.rows)?d.rows:[];
+ if(!source.length||source.length>200)throw Error('Import 1 to 200 products at a time');
+ const seen=new Set(),statements=[],result={ok:true,created:0,updated:0,stock_adjustments:0};
+ const add=(sql,...args)=>statements.push(db.prepare(sql).bind(...args));
+ for(let index=0;index<source.length;index++){
+  const row=source[index],name=String(row.name||'').trim(),price=m(row.price),cost=m(row.cost),stock=i(row.stock),type=row.product_type==='general'?'general':'book',id=row.id?i(row.id):0;
+  if(!name||name.length>240)throw Error(`Row ${index+1}: enter a product name under 240 characters`);
+  if(id&&seen.has(id))throw Error(`Row ${index+1}: product is listed more than once`);
+  if(id)seen.add(id);
+  if(id){
+   const current=await db.prepare('SELECT id,name,price,avg_cost,stock FROM products WHERE id=?').bind(id).first();
+   if(!current)throw Error(`Row ${index+1}: product ${id} no longer exists`);
+   const delta=stock-Number(current.stock||0);
+   add('UPDATE products SET name=?,price=?,avg_cost=? WHERE id=?',name,price,cost,id);
+   if(delta){add('INSERT INTO stock_adjustments(user_id,request_key,product_id,qty,reason,created) VALUES(?,?,?,?,?,?)',user.id,`${key}:${id}`,id,delta,'PDF catalog quantity sync',stamp);result.stock_adjustments++}
+   add('INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)',user.id,'product_import',JSON.stringify({id,before:{name:current.name,price:current.price,cost:current.avg_cost,stock:current.stock},after:{name,price,cost,stock}}),stamp);
+   result.updated++;
+  }else{
+   const creationKey=`${key}:new:${index+1}`;
+   add("INSERT INTO products(name,author,publisher,edition,isbn,price,shelf,stock,low,avg_cost,product_type,brand,color,size,category,image_url,updated_day,creation_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",name,'','','','',price,'',stock,5,cost,type,'','','','','',stamp.slice(0,10),creationKey);
+   if(stock)add("INSERT INTO movements(product_id,qty,reason,created,user_id,cost) SELECT id,?,'Opening balance (PDF catalog sync)',?,?,? FROM products WHERE creation_key=?",stock,stamp,user.id,cost,creationKey);
+   add('INSERT INTO audit(user_id,action,detail,created) VALUES(?,?,?,?)',user.id,'product_import',JSON.stringify({created:true,name,price,cost,stock,product_type:type}),stamp);
+   result.created++;
+  }
+ }
+ result.message=`${result.updated} updated, ${result.created} added`;
+ add('INSERT INTO requests(user_id,path,key,result) VALUES(?,?,?,?)',user.id,'product-import',key,JSON.stringify(result));
+ await db.batch(statements);
+ return result;
+}

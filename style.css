@@ -1253,3 +1253,6 @@ dialog::backdrop,#modal::backdrop,.modal-backdrop,.overlay{background:rgba(120,1
 /* Keep the compact navigation rail usable with the current brand and user blocks. */
 @media screen and (min-width:640px) and (max-width:1023px){#shop-navigation .sidebar-brand>span,#shop-navigation .sidebar-user>span:last-child{display:none}#shop-navigation .sidebar-brand,#shop-navigation .sidebar-user{justify-content:center;padding:8px 0}#shop-navigation .sidebar-brand>svg,#shop-navigation .sidebar-user>.avatar{flex-shrink:0}}
 @media screen and (min-width:1024px){body.rail #shop-navigation .sidebar-brand>span,body.rail #shop-navigation .sidebar-user>span:last-child{display:none}body.rail #shop-navigation .sidebar-brand,body.rail #shop-navigation .sidebar-user{justify-content:center;padding:8px 0}body.rail #shop-navigation .sidebar-brand>svg,body.rail #shop-navigation .sidebar-user>.avatar{flex-shrink:0}}
+
+/* Keep inventory content beside the navigation rail. */
+@media screen and (min-width:640px){body:has(.inventory-page) main{width:auto;margin-inline:var(--rail) 0}}
